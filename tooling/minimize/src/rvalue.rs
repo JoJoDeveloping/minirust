@@ -22,10 +22,7 @@ impl<'cx, 'tcx> FnCtxt<'cx, 'tcx> {
                 use smir::BinOp::*;
                 // handle pattern types by unwrapping them. This is needed for `char` support.
                 let (l, r) = match (bin_op, lty) {
-                    (
-                        Lt | Le | Gt | Ge | Eq | Ne | Cmp,
-                        Type::PatternedPrim { ty, .. },
-                    ) => {
+                    (Lt | Le | Gt | Ge | Eq | Ne | Cmp, Type::PatternedPrim { ty, .. }) => {
                         let ty = ty.extract();
                         (build::transmute(l, ty), build::transmute(r, ty))
                     }
@@ -307,17 +304,23 @@ impl<'cx, 'tcx> FnCtxt<'cx, 'tcx> {
                         }
                     }
                     smir::CastKind::PointerCoercion(smir::PointerCoercion::Unsize) => {
-                        let operand_ty = operand.ty(&self.locals_smir).unwrap();
-                        let old_pointee_rs_ty =
-                            smir::internal(self.tcx, operand_ty).builtin_deref(true).unwrap();
-                        let new_pointee_rs_ty =
-                            smir::internal(self.tcx, *cast_ty).builtin_deref(true).unwrap();
+                        let src_ty =
+                            smir::internal(self.tcx, operand.ty(&self.locals_smir).unwrap());
+                        let dst_ty = smir::internal(self.tcx, *cast_ty);
+                        let old_ptr_rs_ty = self.peel_unsize_ptr(src_ty);
+                        let new_ptr_rs_ty = self.peel_unsize_ptr(dst_ty);
+                        let old_pointee_rs_ty = old_ptr_rs_ty.builtin_deref(true).unwrap();
+                        let new_pointee_rs_ty = new_ptr_rs_ty.builtin_deref(true).unwrap();
 
-                        let Type::Ptr(new_ptr_ty) = self.translate_ty_smir(*cast_ty, span) else {
+                        let Type::Ptr(new_ptr_ty) = self.translate_ty(new_ptr_rs_ty, span) else {
                             rs::span_bug!(span, "ptr to ptr cast to non-pointer");
                         };
-                        let operand = self.translate_operand_smir(operand, span);
-                        match (old_pointee_rs_ty.kind(), new_pointee_rs_ty.kind()) {
+                        let mut operand = self.translate_operand_smir(operand, span);
+                        if src_ty != old_ptr_rs_ty {
+                            let old_ptr_ty = self.translate_ty(old_ptr_rs_ty, span);
+                            operand = build::transmute(operand, old_ptr_ty);
+                        }
+                        let res = match (old_pointee_rs_ty.kind(), new_pointee_rs_ty.kind()) {
                             (rs::TyKind::Array(a_elem, count), rs::TyKind::Slice(s_elem)) => {
                                 if a_elem != s_elem {
                                     rs::span_bug!(
@@ -336,7 +339,7 @@ impl<'cx, 'tcx> FnCtxt<'cx, 'tcx> {
                                 // MIR building generates odd NOP casts, prevent them from causing unexpected trouble.
                                 // See <https://github.com/rust-lang/rust/issues/128880>.
                                 if data_a == data_b {
-                                    operand
+                                    build::transmute(operand, Type::Ptr(new_ptr_ty))
                                 } else {
                                     rs::span_bug!(span, "Unsupported super trait unsizing coercion")
                                 }
@@ -356,6 +359,12 @@ impl<'cx, 'tcx> FnCtxt<'cx, 'tcx> {
                                     span,
                                     "Unsupported unsizing coercion to {new_pointee_rs_ty:?}"
                                 ),
+                        };
+                        if dst_ty != new_ptr_rs_ty {
+                            let dst_mini_ty = self.translate_ty(dst_ty, span);
+                            build::transmute(res, dst_mini_ty)
+                        } else {
+                            res
                         }
                     }
                     smir::CastKind::Transmute
@@ -480,5 +489,29 @@ impl<'cx, 'tcx> FnCtxt<'cx, 'tcx> {
                 (this_expr, this_ty)
             });
         expr
+    }
+}
+
+impl<'tcx> Ctxt<'tcx> {
+    /// Peels `TyKind::Pat` and `CoerceUnsized` wrapper structs (e.g. `NonNull<T>`)
+    /// down to the underlying built-in pointer type.
+    fn peel_unsize_ptr(&self, mut ty: rs::Ty<'tcx>) -> rs::Ty<'tcx> {
+        loop {
+            match *ty.kind() {
+                rs::TyKind::Pat(inner, _) => ty = inner,
+                rs::TyKind::Adt(adt, _) if adt.is_struct() && !adt.is_box() => {
+                    let layout = self.rs_layout_of(ty);
+                    let mut non_zst = (0..layout.fields.count())
+                        .map(|i| (i, layout.field(self, i)))
+                        .filter(|(_, f)| !f.is_zst());
+                    let (Some((idx, f)), None) = (non_zst.next(), non_zst.next()) else { break ty };
+                    if layout.fields.offset(idx).bytes() != 0 || layout.size != f.size {
+                        break ty;
+                    }
+                    ty = f.ty;
+                }
+                _ => break ty,
+            }
+        }
     }
 }

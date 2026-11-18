@@ -155,6 +155,31 @@ fn test_char_match() {
     assert!(matched);
 }
 
+trait GetVal {
+    fn get_val(&self) -> usize;
+}
+impl GetVal for usize {
+    fn get_val(&self) -> usize {
+        *self
+    }
+}
+
+fn test_unsize() {
+    let arr = [10i32, 20, 30];
+    let p_slice: NonNullSlicePtr<i32> = unsafe { transmute::<_, NonNullPtr<[i32; 3]>>(&raw const arr) };
+    assert!(unsafe { (*transmute::<_, *const [i32]>(p_slice))[1] } == 20);
+
+    let nn_slice: NonNull<[i32]> = NonNull::from(&arr);
+    assert!(unsafe { nn_slice.as_ref()[2] } == 30);
+
+    let val: usize = 777;
+    let p_dyn: NonNullPtr<dyn GetVal> = unsafe { transmute::<_, NonNullPtr<usize>>(&raw const val) };
+    assert!(unsafe { (*transmute::<_, *const dyn GetVal>(p_dyn)).get_val() } == 777);
+
+    let nn_dyn: NonNull<dyn GetVal> = NonNull::from(&val);
+    assert!(unsafe { nn_dyn.as_ref().get_val() } == 777);
+}
+
 fn main() {
     test_range_pat();
     test_or_pat();
@@ -165,4 +190,5 @@ fn main() {
     test_char_cmp();
     test_char_cast();
     test_char_match();
+    test_unsize();
 }
