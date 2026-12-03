@@ -125,9 +125,9 @@ impl PtrType {
             PtrType::Ref { pointee, .. } | PtrType::Box { pointee } => {
                 pointee.check_wf::<T>(prog)?;
             }
-            PtrType::Raw { .. } | PtrType::FnPtr => (),
-            PtrType::VTablePtr(trait_name) => {
-                ensure_wf(prog.traits.contains_key(trait_name), "PtrType::VTablePtr: trait name doesn't exist")?;
+            PtrType::Raw { .. } | PtrType::Fn => (),
+            PtrType::VTable(trait_name) => {
+                ensure_wf(prog.traits.contains_key(trait_name), "PtrType::VTable: trait name doesn't exist")?;
             }
         }
 
@@ -164,18 +164,25 @@ impl Type {
                     _ => throw_ill_formed!("Type::PatternedPrim: pattern does not match inner type"),
                 }
             }
-            Tuple { mut sized_fields, unsized_field, sized_head_layout } => {
-                // The fields must not overlap.
-                // We check fields in the order of their (absolute) offsets.
-                sized_fields.sort_by_key(|(offset, _ty)| offset);
-                let mut last_end = Size::ZERO;
+            Tuple { sized_fields, unsized_field, sized_head_layout } => {
+                let mut sized_offsets = list![];
                 for (offset, ty) in sized_fields {
                     // Recursively check the field type.
                     ty.check_wf::<T>(prog)?;
-                    // Ensure it fits after the one we previously checked.
+                    let layout = ty.layout::<T>();
+                    ensure_wf(layout.is_sized(), "Type::Tuple: unsized field type in head")?;
+                    // Save the offset and the size
+                    let size = layout.expect_size("ensured to be sized above");
+                    sized_offsets.push((offset, size));
+                }
+                // The fields must not overlap.
+                // We check fields in the order of their (absolute) offsets.
+                // When two fields are at the same offset, we put the zero-sized fields first.
+                sized_offsets.sort_by_key(|(off, sz)| (off, sz));
+                let mut last_end = Size::ZERO;
+                for (offset, sz) in sized_offsets {
                     ensure_wf(offset >= last_end, "Type::Tuple: overlapping fields")?;
-                    ensure_wf(ty.layout::<T>().is_sized(), "Type::Tuple: unsized field type in head")?;
-                    last_end = offset + ty.layout::<T>().expect_size("ensured to be sized above");
+                    last_end = offset + sz;
                 }
                 // The unsized field must actually be unsized.
                 if let Some(unsized_field) = unsized_field {
@@ -321,14 +328,14 @@ impl Constant {
                 relocation.check_wf(prog.globals)?;
             }
             (Constant::FnPointer(fn_name), Type::Ptr(ptr_ty)) => {
-                ensure_wf(matches!(ptr_ty, PtrType::FnPtr), "Constant::FnPointer: non function pointer type")?;
+                ensure_wf(matches!(ptr_ty, PtrType::Fn), "Constant::FnPointer: non function pointer type")?;
                 ensure_wf(prog.functions.contains_key(fn_name), "Constant::FnPointer: invalid function name")?;
             }
             (Constant::VTablePointer(vtable_name), Type::Ptr(ptr_ty)) => {
                 let Some(vtable) = prog.vtables.get(vtable_name) else {
                     throw_ill_formed!("Constant::VTablePointer: invalid vtable name");
                 };
-                ensure_wf(ptr_ty == PtrType::VTablePtr(vtable.trait_name), "Constant::VTablePointer: non or wrong vtable pointer type")?;
+                ensure_wf(ptr_ty == PtrType::VTable(vtable.trait_name), "Constant::VTablePointer: non or wrong vtable pointer type")?;
             }
             (Constant::PointerWithoutProvenance(addr), Type::Ptr(_)) => {
                 ensure_wf(
@@ -475,7 +482,7 @@ impl ValueExpr {
                         Type::Int(IntType::usize_ty::<T>())
                     }
                     VTableMethodLookup(method) => {
-                        let Type::Ptr(PtrType::VTablePtr(trait_name)) = operand else {
+                        let Type::Ptr(PtrType::VTable(trait_name)) = operand else {
                             throw_ill_formed!("UnOp::VTableMethodLookup: invalid operand: not a vtable pointer");
                         };
 
@@ -483,7 +490,7 @@ impl ValueExpr {
                         let trait_methods = prog.traits[trait_name];
                         ensure_wf(trait_methods.contains(method), "UnOp::VTableMethodLookup: invalid operand: method doesn't exist in trait")?;
 
-                        Type::Ptr(PtrType::FnPtr)
+                        Type::Ptr(PtrType::Fn)
                     }
                 }
             }
@@ -779,7 +786,7 @@ impl Terminator {
             }
             Call { callee, calling_convention: _, arguments, ret, next_block, unwind_block } => {
                 let ty = callee.check_wf::<T>(func.locals, prog)?;
-                ensure_wf(matches!(ty, Type::Ptr(PtrType::FnPtr)), "Terminator::Call: invalid type")?;
+                ensure_wf(matches!(ty, Type::Ptr(PtrType::Fn)), "Terminator::Call: invalid type")?;
 
                 // Return and argument expressions must all typecheck with some sized type.
                 let ret_ty = ret.check_wf::<T>(func.locals, prog)?;

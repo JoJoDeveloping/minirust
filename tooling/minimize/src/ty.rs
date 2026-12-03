@@ -141,7 +141,7 @@ impl<'tcx> Ctxt<'tcx> {
                     let layout = self.rs_layout_of(*elem_ty);
                     let size = translate_size(layout.size);
                     let count = c.try_to_target_usize(self.tcx).unwrap();
-                    let ranges = vec![0, count];
+                    let ranges = vec![0; count as usize];
 
                     ranges
                         .iter()
@@ -232,7 +232,7 @@ impl<'tcx> Ctxt<'tcx> {
                 let elem = GcCow::new(self.translate_ty(*ty, span));
                 Type::Array { elem, count }
             }
-            rs::TyKind::FnPtr(..) => Type::Ptr(PtrType::FnPtr),
+            rs::TyKind::FnPtr(..) => Type::Ptr(PtrType::Fn),
             rs::TyKind::FnDef(..) => {
                 // FnDef types don't carry data, everything relevant is in the type
                 // (which we handle when translating calls).
